@@ -1,0 +1,112 @@
+---
+# OPENRC service ensure for Solr (always runs — idempotent; self-heals a
+# re-extracted bundled solr.in.sh or a service that died between runs).
+# Replicates exactly what the wizard leaves behind on systemd platforms:
+# /etc/default/<svc>.in.sh (bundled example + wizard block), log4j2.xml,
+# 0750/0640 data tree, then the OpenRC unit + guarded enable/start.
+# bin/solr sources "$(dirname $0)/solr.in.sh" FIRST; only after the bundled
+# file is renamed does the /etc/default/solr.in.sh below win (same trick the
+# wizard uses on systemd platforms). Stat-guarded instead of creates: so a
+# re-run after a failed pass (re-extraction restores the bundled file) is
+# re-retired correctly.
+- name: SOLR | Stat bundled solr.in.sh
+  ansible.builtin.stat:
+    path: "{{ solr_install_path }}/{{ solr_service }}/bin/solr.in.sh"
+  register: solr_bundled_insh
+
+- name: SOLR | Retire bundled solr.in.sh so /etc/default wins
+  ansible.builtin.command: >
+    mv {{ solr_install_path }}/{{ solr_service }}/bin/solr.in.sh
+       {{ solr_install_path }}/{{ solr_service }}/bin/solr.in.sh.orig
+  changed_when: true
+  become: true
+  when: solr_bundled_insh.stat.exists
+
+- name: SOLR | Seed /etc/default config from the bundled example
+  # force: false = seed only (wizard semantics: never clobber existing
+  # config); the block below is appended to whatever ends up in the file.
+  ansible.builtin.copy:
+    src: "{{ solr_install_path }}/{{ solr_service }}/bin/solr.in.sh.orig"
+    remote_src: true
+    dest: "/etc/default/{{ solr_service }}.in.sh"
+    owner: root
+    group: "{{ solr_user }}"
+    mode: "0640"
+    force: false
+  become: true
+
+# Exact block the wizard appends on systemd platforms.
+- name: SOLR | Wire data dir, logs and port into /etc/default config
+  ansible.builtin.blockinfile:
+    path: "/etc/default/{{ solr_service }}.in.sh"
+    marker: "# {mark} ANSIBLE MANAGED SOLR SERVICE BLOCK"
+    block: |
+      SOLR_PID_DIR="{{ solr_files_path }}"
+      SOLR_HOME="{{ solr_files_path }}/data"
+      LOG4J_PROPS="{{ solr_files_path }}/log4j2.xml"
+      SOLR_LOGS_DIR="{{ solr_files_path }}/logs"
+      SOLR_PORT_LISTEN="{{ solr_port }}"
+  become: true
+
+- name: SOLR | Create data directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ solr_user }}"
+    group: "{{ solr_user }}"
+    mode: "0750"
+  become: true
+  loop:
+    - "{{ solr_files_path }}/data"
+    - "{{ solr_files_path }}/logs"
+
+- name: SOLR | Install log4j2 config into the data dir
+  ansible.builtin.copy:
+    src: "{{ solr_install_path }}/{{ solr_service }}/server/resources/log4j2.xml"
+    remote_src: true
+    dest: "{{ solr_files_path }}/log4j2.xml"
+    owner: "{{ solr_user }}"
+    group: "{{ solr_user }}"
+    mode: "0640"
+  become: true
+
+- name: SOLR | Chown data dir to the solr user
+  ansible.builtin.file:
+    path: "{{ solr_files_path }}"
+    state: directory
+    owner: "{{ solr_user }}"
+    group: "{{ solr_user }}"
+    recurse: true
+  become: true
+
+- name: SOLR | Configure OpenRC conf.d
+  ansible.builtin.template:
+    src: init/solr-conf.d.j2
+    dest: "/etc/conf.d/{{ solr_service }}"
+    owner: root
+    group: root
+    mode: "0644"
+  become: true
+
+- name: SOLR | Configure OpenRC unit
+  ansible.builtin.template:
+    src: init/solr.openrc.j2
+    dest: "/etc/init.d/{{ solr_service }}"
+    owner: root
+    group: root
+    mode: "0755"
+  become: true
+
+- name: SOLR | Enable solr at default runlevel
+  ansible.builtin.command: "rc-update add {{ solr_service }} default"
+  register: solr_rcupdate
+  changed_when: "'already installed' not in solr_rcupdate.stdout"
+  failed_when: solr_rcupdate.rc not in [0, 1]
+  become: true
+
+- name: SOLR | Start solr
+  ansible.builtin.command: "rc-service {{ solr_service }} start"
+  register: solr_rcstart
+  # openrc writes the "already been started" warning to stderr
+  changed_when: "'already been started' not in (solr_rcstart.stdout ~ solr_rcstart.stderr)"
+  become: true

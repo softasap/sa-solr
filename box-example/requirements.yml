@@ -1,0 +1,5 @@
+---
+roles:
+  - name: softasap.sa-solr
+    src: https://github.com/softasap/sa-solr.git
+    version: master

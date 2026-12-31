@@ -1,13 +1,22 @@
 ---
-# defaults file for sa-tomcat
+# defaults file for sa-solr
 
   root_dir: "{{ role_path }}"
   role_dir: "{{ role_path }}"
 
-  java_version: 8
   option_install_java: false
 
-  solr_version: 8.5.2
+  # Apache Solr version to install. 10.x is the current stable line
+  # (10.1.0 verified live 2026-12-30 on downloads.apache.org; everything
+  # below 9.11 is EOL). The role installs from the official Apache tgz via
+  # the bundled bin/install_solr_service.sh wizard on systemd platforms.
+  # Any published version installs the same way: bump solr_version and the
+  # checksum sidecar is re-read at install time.
+  solr_version: "10.1.0"
+  # Current releases live under /solr/solr/<version>/ (8.x-era URLs under
+  # /dist/lucene/solr/ are gone; old versions remain on archive.apache.org).
+  solr_download_base_url: "https://downloads.apache.org/solr/solr"
+  # Alternative: https://archive.apache.org/dist/solr/solr
 
   solr_files_path: /var/solr
   solr_install_path: /opt
@@ -16,18 +25,22 @@
   solr_user: solr
   solr_download_dir: /tmp/solr
 
-#java
-  option_validate_checksum: false
-  option_accept_non_oracle_mirror: false
+  # Solr 10 requires a Java 21 JRE floor (enforced by bin/solr itself,
+  # JAVA_VER_REQ=21). Java stays distro-tracked: no pinned JDK downloads.
+  # Alpine needs the explicit openjdk21-jre package (the virtual java-jre
+  # name can resolve an older JDK on the stale-repo 3.18-based box) plus
+  # bash because bin/solr is a bash script.
+  solr_java_packages:
+    Debian: openjdk-21-jdk
+    RedHat: java-21-openjdk
+    Suse: openjdk-21-jdk
+  solr_java_package: "{{ 'openjdk21-jre' if ansible_os_family == 'Alpine' else solr_java_packages[ansible_os_family] | default('openjdk-21-jdk') }}"
 
-  alternative_java_6_7_mirror: "ftp://ftp.slackware.com/.1/funtoo/distfiles/oracle-java/"
-
-  java_debian_install_method: installer # source
-
-  java_download_folder: /usr/src
-  java_folder: /usr/lib/jvm
-  java_alias: "java-{{ java_version }}-oracle"
-
-  known_hashes:
-    "jdk-7u80-linux-x64.tar.gz": "sha256:bad9a731639655118740bee119139c1ed019737ec802a630dd7ad7aab4309623"
-
+  # lsof is recommended by the install wizard for more stable start/stop.
+  # Alpine additionally needs procps: bin/solr requires a POSIX ps
+  # supporting -p (busybox ps cannot, and refuses to start Solr).
+  solr_extra_packages:
+    Debian: [lsof]
+    RedHat: [lsof]
+    Suse: [lsof]
+    Alpine: [procps]

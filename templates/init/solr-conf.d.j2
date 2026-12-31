@@ -1,0 +1,8 @@
+# /etc/conf.d/{{ solr_service }} — OpenRC environment overrides for Apache
+# Solr (sourced by openrc-run before the init script runs).
+SOLR_USER="{{ solr_user }}"
+SOLR_BASE="{{ solr_install_path }}/{{ solr_service }}"
+SOLR_DATA="{{ solr_files_path }}"
+SOLR_PORT_LISTEN="{{ solr_port }}"
+# JVM heap passed to bin/solr start (it defaults to 512m when empty).
+SOLR_HEAP="512m"

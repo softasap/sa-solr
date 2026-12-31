@@ -1,39 +1,163 @@
 ---
+# Solr install. Two paths:
+#  - systemd platforms: the official bundled wizard bin/install_solr_service.sh
+#    (extracted from the checksum-verified tgz), exactly the legacy flow. The
+#    wizard is systemd-only since Solr 10 (it requires systemctl and matches
+#    the distro via /etc/os-release).
+#  - OpenRC platforms (alpine): manual mirror of what the wizard does —
+#    extract, symlink, /etc/default/solr.in.sh config, OpenRC unit. The
+#    wizard aborts on alpine ("unable to auto-detect distro").
+# Install (download/extract/service creation) is guarded by presence; the
+# service-ensure tasks and the liveness wait always run so a dead service
+# never sails through a re-converge.
+- name: SOLR | Resolve the service deliverable path for this init system
+  ansible.builtin.set_fact:
+    solr_service_marker: >-
+      {{ (ansible_service_mgr == 'systemd')
+         | ternary('/etc/systemd/system/' ~ solr_service ~ '.service',
+                   '/etc/init.d/' ~ solr_service) }}
 
-  - name: SOLR | Check if is present
-    command: "test -x /opt/solr-{{ solr_version }}/bin"
-    ignore_errors: yes
-    register: solr_present
-    tags:
-      - skip_ansible_lint
+- name: SOLR | Check if the pinned version is present
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - "{{ solr_install_path }}/solr-{{ solr_version }}/bin/solr"
+    - "{{ solr_service_marker }}"
+  register: solr_present_list
 
-  - name: SOLR | Ensure SOLR download dir exists
-    file: path="{{ solr_download_dir }}" state=directory
-    when: solr_present is failed
+# Skip only when BOTH the pinned tree and the service deliverable exist:
+# a run that died between extraction and service install must re-enter.
+- name: SOLR | Evaluate presence
+  ansible.builtin.set_fact:
+    solr_present: "{{ solr_present_list.results | rejectattr('stat.exists') | list | length == 0 }}"
 
-  - name: SOLR | Download distribution
-    get_url:
-      url: "http://www.apache.org/dist/lucene/solr/{{ solr_version }}/solr-{{ solr_version }}.tgz"
-      dest: "{{ solr_download_dir }}/solr-{{ solr_version }}.tgz"
-    when: solr_present is failed
+- name: SOLR | Run the install flow (skipped when the pinned version exists)
+  when: not solr_present
+  block:
 
-  - name: SOLR | Unpack wizard shell script
-    command: >
+    - name: SOLR | Ensure download dir exists
+      ansible.builtin.file:
+        path: "{{ solr_download_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: SOLR | Download checksum sidecar
+      ansible.builtin.get_url:
+        url: "{{ solr_download_base_url }}/{{ solr_version }}/solr-{{ solr_version }}.tgz.sha512"
+        dest: "{{ solr_download_dir }}/solr-{{ solr_version }}.tgz.sha512"
+        mode: "0644"
+        timeout: 120
+
+    - name: SOLR | Read published checksum
+      ansible.builtin.slurp:
+        src: "{{ solr_download_dir }}/solr-{{ solr_version }}.tgz.sha512"
+      register: solr_sha512_raw
+
+    - name: SOLR | Extract checksum from sidecar
+      ansible.builtin.set_fact:
+        solr_sha512: "{{ (solr_sha512_raw.content | b64decode).split()[0] }}"
+
+    - name: SOLR | Download distribution (sha512 verified against sidecar)
+      ansible.builtin.get_url:
+        url: "{{ solr_download_base_url }}/{{ solr_version }}/solr-{{ solr_version }}.tgz"
+        dest: "{{ solr_download_dir }}/solr-{{ solr_version }}.tgz"
+        mode: "0644"
+        checksum: "sha512:{{ solr_sha512 }}"
+        timeout: 900
+      retries: 3
+      delay: 30
+      register: solr_download
+      until: solr_download is not failed
+
+    - name: SOLR | Unpack wizard shell script
+      ansible.builtin.command: >
         tar xzf solr-{{ solr_version }}.tgz
         solr-{{ solr_version }}/bin/install_solr_service.sh --strip-components=2
-    args:
-      chdir: "{{ solr_download_dir }}"
-    when: solr_present is failed
-    tags:
-      - skip_ansible_lint
+      args:
+        chdir: "{{ solr_download_dir }}"
+        creates: "{{ solr_download_dir }}/install_solr_service.sh"
+      # single-file extract with --strip-components; unarchive cannot do this
+      changed_when: false
+      # noqa: command-instead-of-module
 
-  - name: SOLR | Execute magic wizard
-    command: >
-       ./install_solr_service.sh solr-{{ solr_version }}.tgz -f
-       -d {{ solr_files_path }} -i {{ solr_install_path }}
-       -p {{ solr_port }} -s {{ solr_service }} -u {{ solr_user }}
-    args:
-      chdir: "{{ solr_download_dir }}"
-    become: yes
-    when: solr_present is failed
-    ignore_errors: docker_test is defined
+    # GPG (.asc + KEYS) verification stays a documented manual step; the
+    # automated trust boundary is the sha512 sidecar above.
+    - name: SOLR | SELinux | Prepare solr file contexts (SELinux enforcing hosts)
+      when:
+        - ansible_os_family == 'RedHat'
+        - ansible_selinux is defined
+        - ansible_selinux.status | default('disabled') == 'enabled'
+      block:
+        - name: SOLR | SELinux | Install policycoreutils tooling
+          ansible.builtin.package:
+            name: policycoreutils-python-utils
+            state: present
+          become: true
+
+        - name: SOLR | SELinux | Add bin_t context for the install tree
+          community.general.sefcontext:
+            target: "{{ solr_install_path }}/solr(/.*)?"
+            setype: bin_t
+            state: present
+          become: true
+
+        - name: SOLR | SELinux | Add var_lib_t context for the data tree
+          community.general.sefcontext:
+            target: "{{ solr_files_path }}(/.*)?"
+            setype: var_lib_t
+            state: present
+          become: true
+
+    - name: SOLR | Execute the official install wizard (systemd)
+      ansible.builtin.command: >
+        ./install_solr_service.sh solr-{{ solr_version }}.tgz -f
+        -d {{ solr_files_path }} -i {{ solr_install_path }}
+        -p {{ solr_port }} -s {{ solr_service }} -u {{ solr_user }}
+      args:
+        chdir: "{{ solr_download_dir }}"
+        creates: "/etc/systemd/system/{{ solr_service }}.service"
+      become: true
+      when: ansible_service_mgr == 'systemd'
+
+    - name: SOLR | Manual install (extract + layout, no systemd)
+      ansible.builtin.include_tasks: tasks_solr_alpine.yml
+      when: ansible_service_mgr != 'systemd'
+
+# Synchronous, AFTER the trees exist and BEFORE the service is ensured:
+# relabeling in an end-of-play handler would crash-loop the unit under
+# enforcing SELinux. restorecon on an already-labeled tree is a no-op.
+- name: SOLR | SELinux | Apply file contexts
+  ansible.builtin.command: "restorecon -R {{ item }}"
+  changed_when: false
+  become: true
+  when:
+    - ansible_os_family == 'RedHat'
+    - ansible_selinux is defined
+    - ansible_selinux.status | default('disabled') == 'enabled'
+  loop:
+    - "{{ solr_install_path }}/solr"
+    - "{{ solr_files_path }}"
+
+# Always-run service ensure (idempotent; self-heals a clobbered config or a
+# service that died between runs). Mirrors the wizard's end state on
+# non-systemd hosts; on systemd hosts the wizard already enabled+started it.
+- name: SOLR | Ensure service config and start (OpenRC)
+  ansible.builtin.include_tasks: tasks_solr_openrc_service.yml
+  when: ansible_service_mgr != 'systemd'
+
+- name: SOLR | Ensure service is started (systemd)
+  # openrc hosts are handled by the guarded rc-service tasks above: the
+  # generic service module reports changed unconditionally for custom
+  # OpenRC init scripts, which would break idempotence.
+  ansible.builtin.service:
+    name: "{{ solr_service }}"
+    state: started
+    enabled: true
+  become: true
+  when: ansible_service_mgr == 'systemd'
+
+- name: SOLR | Wait for solr to accept connections on port {{ solr_port }}
+  ansible.builtin.wait_for:
+    host: 127.0.0.1
+    port: "{{ solr_port }}"
+    timeout: 600

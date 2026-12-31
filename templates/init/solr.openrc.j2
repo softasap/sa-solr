@@ -1,0 +1,39 @@
+#!/sbin/openrc-run
+# OpenRC service for Apache Solr (alpine / non-systemd platforms).
+# Wraps Solr's own bin/solr control script as the solr user; bin/solr
+# daemonizes itself and reads /etc/default/solr.in.sh (pid dir, data dir,
+# logs, port), so this unit stays thin.
+
+NAME="Apache Solr"
+SOLR_USER="{{ solr_user }}"
+SOLR_BASE="{{ solr_install_path }}/{{ solr_service }}"
+SOLR_DATA="{{ solr_files_path }}"
+SOLR_PORT_LISTEN="{{ solr_port }}"
+
+depend() {
+    need net
+    after firewall
+}
+
+start() {
+    ebegin "Starting ${NAME}"
+    # bin/solr start reads SOLR_HEAP (default 512m) from the environment.
+    su -l "${SOLR_USER}" -c "SOLR_HEAP='${SOLR_HEAP}' ${SOLR_BASE}/bin/solr start" &> /dev/null
+    eend $?
+}
+
+stop() {
+    ebegin "Stopping ${NAME}"
+    su -l "${SOLR_USER}" -c "${SOLR_BASE}/bin/solr stop" &> /dev/null
+    eend $?
+}
+
+status() {
+    local pidfile="${SOLR_DATA}/solr-${SOLR_PORT_LISTEN}.pid"
+    if [ -f "$pidfile" ] && kill -0 "$(cat "$pidfile")" 2> /dev/null; then
+        echo "${NAME} is running"
+        return 0
+    fi
+    echo "${NAME} is not running"
+    return 3
+}
