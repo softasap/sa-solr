@@ -1,0 +1,223 @@
+---
+# Verify sa-solr. Beyond presence/layout this runs the GOLD round-trip:
+# create a core through the Solr API, index a unique document through the
+# update API, query it back through the select API and assert the payload —
+# then restart the service and prove the core + document survive (proves
+# the /var/solr data-dir wiring).
+- name: Verify sa-solr installation
+  hosts: all
+  gather_facts: true
+  become: true
+
+  pre_tasks:
+    - name: Verify | Load role defaults for the version pin
+      ansible.builtin.include_vars:
+        file: "{{ playbook_dir }}/../../defaults/main.yml"
+
+    - name: Verify | Display expected version
+      ansible.builtin.debug:
+        msg: "expecting solr {{ solr_version }} on {{ ansible_distribution }} {{ ansible_distribution_version }} ({{ ansible_os_family }}, {{ ansible_service_mgr }})"
+
+  tasks:
+    - name: Verify | Stat solr version symlink
+      ansible.builtin.stat:
+        path: "{{ solr_install_path }}/{{ solr_service }}"
+        follow: false
+      register: solr_link
+
+    - name: Verify | Assert symlink resolves to the pinned version
+      ansible.builtin.assert:
+        that:
+          - solr_link.stat.islnk
+          - solr_link.stat.lnk_target is match('.*solr-' ~ solr_version ~ '$')
+        fail_msg: "{{ solr_install_path }}/{{ solr_service }} -> {{ solr_link.stat.lnk_target | default('missing') }} does not match pinned solr-{{ solr_version }}"
+        success_msg: "install symlink matches pinned version {{ solr_version }}"
+
+    - name: Verify | Stat layout paths
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      register: solr_layout
+      loop:
+        - "{{ solr_install_path }}/solr-{{ solr_version }}/bin"
+        - "{{ solr_files_path }}/data"
+        - "{{ solr_files_path }}/logs"
+        - "/etc/default/{{ solr_service }}.in.sh"
+
+    - name: Verify | Assert layout exists
+      ansible.builtin.assert:
+        that:
+          - item.stat.exists
+        fail_msg: "{{ item.item }} is missing"
+        success_msg: "{{ item.item }} exists"
+      loop: "{{ solr_layout.results }}"
+
+    - name: Verify | java runs and meets the Solr 10 floor (21)
+      ansible.builtin.command: java -version
+      changed_when: false
+      register: solr_java_version
+
+    - name: Verify | Assert java major >= 21
+      ansible.builtin.assert:
+        that:
+          - solr_java_version.stderr | regex_search('[0-9]+') | int >= 21
+        fail_msg: "java below the Solr 10 floor: {{ solr_java_version.stderr | trim }}"
+        success_msg: "java floor satisfied: {{ solr_java_version.stderr | trim }}"
+
+    - name: Verify | Installed solr version matches the pin
+      ansible.builtin.command: "{{ solr_install_path }}/{{ solr_service }}/bin/solr version"
+      changed_when: false
+      become: true
+      register: solr_version_report
+
+    - name: Verify | Assert solr version
+      ansible.builtin.assert:
+        that:
+          - solr_version_report.stdout is contains(solr_version)
+        fail_msg: "solr version reports '{{ solr_version_report.stdout | trim }}', expected {{ solr_version }}"
+        success_msg: "solr version {{ solr_version_report.stdout | trim }} on {{ ansible_hostname }}"
+
+    - name: Verify | systemd platforms | service is enabled and active
+      when: ansible_service_mgr == 'systemd'
+      block:
+        - name: Verify | Collect service facts
+          ansible.builtin.service_facts:
+
+        - name: Verify | Assert solr service enabled
+          ansible.builtin.assert:
+            that:
+              - ansible_facts.services[(solr_service ~ '.service')].status == 'enabled'
+            fail_msg: "{{ solr_service }}.service is not enabled"
+            success_msg: "{{ solr_service }}.service is enabled"
+
+        - name: Verify | Assert solr service active
+          ansible.builtin.assert:
+            that:
+              - ansible_facts.services[(solr_service ~ '.service')].state == 'running'
+            fail_msg: "{{ solr_service }}.service is not running"
+            success_msg: "{{ solr_service }}.service is running"
+
+    - name: Verify | OpenRC platforms | service is started and scheduled
+      when: ansible_service_mgr != 'systemd'
+      block:
+        - name: Verify | rc-service status
+          ansible.builtin.command: "rc-service {{ solr_service }} status"
+          changed_when: false
+          register: solr_rcstatus
+
+        - name: Verify | Assert openrc service started
+          ansible.builtin.assert:
+            that:
+              - solr_rcstatus.rc == 0
+            fail_msg: "{{ solr_service }} openrc status rc={{ solr_rcstatus.rc }} ({{ solr_rcstatus.stdout }})"
+            success_msg: "{{ solr_service }} openrc service is started"
+
+        - name: Verify | Assert solr scheduled at default runlevel
+          ansible.builtin.command: "rc-update show default"
+          changed_when: false
+          register: solr_rcupdate_show
+
+        - name: Verify | Assert runlevel entry
+          ansible.builtin.assert:
+            that:
+              - solr_rcupdate_show.stdout is contains(solr_service)
+            fail_msg: "{{ solr_service }} not in default runlevel"
+            success_msg: "{{ solr_service }} in default runlevel"
+
+    - name: Verify | HTTP liveness on the admin UI
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ solr_port }}/solr/"
+        status_code: 200
+      register: solr_http
+
+    # ---- GOLD round-trip: create -> index -> query -> restart -> query ----
+
+    - name: Verify | GOLD | Unique searchable payload for this host
+      ansible.builtin.set_fact:
+        gold_token: "solrgold{{ 100000000 | random }}"
+
+    - name: Verify | GOLD | Create the core via the Collections API (Solr 10)
+      # Solr 10's _default configset rejects bare CoreAdmin CREATE
+      # ("coreNodeName missing"); the Collections API is the supported path
+      # and no-ops cleanly when the collection already exists.
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ solr_port }}/solr/admin/collections?action=CREATE&name=goldcore&numShards=1&collection.configName=_default&wt=json"
+        status_code: [200, 400]
+      register: gold_create
+
+    - name: Verify | GOLD | Assert collection reports success
+      ansible.builtin.assert:
+        that:
+          - gold_create.status == 200 or (gold_create.json.error is defined and gold_create.json.error.msg is contains('exist'))
+        fail_msg: "collection CREATE failed: {{ gold_create.json | default(gold_create) }}"
+        success_msg: "core goldcore created"
+
+    - name: Verify | GOLD | Index a document through the update API
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ solr_port }}/solr/goldcore/update?commit=true"
+        method: POST
+        body_format: json
+        body:
+          - id: "gold-doc-1"
+            gold_text_s: "{{ gold_token }}"
+        status_code: 200
+      register: gold_index
+
+    - name: Verify | GOLD | Assert index commit succeeded
+      ansible.builtin.assert:
+        that:
+          - gold_index.json.responseHeader.status == 0
+        fail_msg: "update API failed: {{ gold_index.json | default(gold_index) }}"
+        success_msg: "document gold-doc-1 indexed with {{ gold_token }}"
+
+    - name: Verify | GOLD | Query the document back through the select API
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ solr_port }}/solr/goldcore/select?q=gold_text_s:{{ gold_token }}&wt=json"
+        status_code: 200
+      register: gold_select
+
+    - name: Verify | GOLD | Assert the indexed payload comes back
+      ansible.builtin.assert:
+        that:
+          - gold_select.json.response.numFound == 1
+          - gold_select.json.response.docs | length == 1
+          - gold_select.json.response.docs[0].gold_text_s == gold_token
+        fail_msg: "select did not return the indexed document: {{ gold_select.json | default(gold_select) }}"
+        success_msg: "select returned gold-doc-1 with the expected payload"
+
+    - name: Verify | Restart solr (survival check)
+      ansible.builtin.service:
+        name: "{{ solr_service }}"
+        state: restarted
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | Restart solr via OpenRC (survival check)
+      ansible.builtin.command: "rc-service {{ solr_service }} restart"
+      changed_when: true
+      when: ansible_service_mgr != 'systemd'
+
+    - name: Verify | Wait for solr to come back
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: "{{ solr_port }}"
+        timeout: 300
+
+    - name: Verify | GOLD | Re-query after restart
+      # the collection takes a few seconds to come back online after the
+      # service restart (port accepts connections before cores are loaded)
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ solr_port }}/solr/goldcore/select?q=gold_text_s:{{ gold_token }}&wt=json"
+        status_code: 200
+      register: gold_select_after_restart
+      retries: 12
+      delay: 10
+      until:
+        - gold_select_after_restart.status == 200
+        - (gold_select_after_restart.json.response.numFound | default(0)) == 1
+
+    - name: Verify | GOLD | Assert the indexed document survived the restart
+      ansible.builtin.assert:
+        that:
+          - gold_select_after_restart.json.response.numFound == 1
+          - gold_select_after_restart.json.response.docs[0].gold_text_s == gold_token
+        fail_msg: "document did not survive the service restart (data dir wiring broken)"
+        success_msg: "core + document survived the service restart"

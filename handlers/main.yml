@@ -1,2 +1,4 @@
 ---
 # handlers file for sa-solr
+# (none: the install wizard starts the service itself; verify restarts it
+# explicitly for the data-dir survival check)

@@ -1,0 +1,61 @@
+---
+# Manual mirror of what bin/install_solr_service.sh does, for hosts without
+# systemd (the wizard requires systemctl and aborts on unknown distros, so
+# alpine/OpenRC cannot use it). INSTALL part: user, extraction, tightened
+# permissions and the version symlink — guarded by presence (included from
+# the install block in tasks_solr.yml). The config/service ensure part lives
+# in tasks_solr_openrc_service.yml and always runs.
+- name: SOLR | Create solr system group
+  ansible.builtin.group:
+    name: "{{ solr_user }}"
+    system: true
+  become: true
+
+# busybox adduser -S does not create a same-name group (user lands in
+# nogroup), so the group is created explicitly above.
+- name: SOLR | Create solr system user
+  ansible.builtin.user:
+    name: "{{ solr_user }}"
+    system: true
+    group: "{{ solr_user }}"
+    shell: /bin/sh
+    home: "{{ solr_files_path }}"
+    create_home: true
+  become: true
+
+- name: SOLR | Ensure /etc/default exists
+  ansible.builtin.file:
+    path: /etc/default
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  become: true
+
+- name: SOLR | Extract distribution
+  ansible.builtin.unarchive:
+    src: "{{ solr_download_dir }}/solr-{{ solr_version }}.tgz"
+    dest: "{{ solr_install_path }}/"
+    remote_src: true
+  become: true
+
+# Tighten permissions like the wizard does (root-owned tree, exec only in bin).
+# find -exec (no pipes: busybox-safe, no shell needed).
+- name: SOLR | Normalize install tree permissions
+  ansible.builtin.shell: |
+    chown -R root:root "{{ solr_install_path }}/solr-{{ solr_version }}"
+    find "{{ solr_install_path }}/solr-{{ solr_version }}" -type d -exec chmod 0755 {} +
+    find "{{ solr_install_path }}/solr-{{ solr_version }}" -type f -exec chmod 0644 {} +
+    chmod -R 0755 "{{ solr_install_path }}/solr-{{ solr_version }}/bin"
+  args:
+    executable: /bin/sh
+  changed_when: false
+  become: true
+
+- name: SOLR | Install version symlink
+  ansible.builtin.file:
+    src: "{{ solr_install_path }}/solr-{{ solr_version }}"
+    dest: "{{ solr_install_path }}/{{ solr_service }}"
+    state: link
+    force: true
+  become: true
