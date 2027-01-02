@@ -143,3 +143,11 @@ MOLECULE_TEST_ROLE=sa-solr poetry run molecule test -s docker    # geerlingguy u
 The verifier runs a full search round-trip (core admin API create, update
 API index, select API query against a control-side expected payload) and a
 service-restart survival check proving the `/var/solr` data-dir wiring.
+
+## Migration notes
+
+### From 1.6.0
+
+If you migrate from 1.6.0, grep your playbooks for the variables below — setting any of them now has no effect.
+
+- `option_validate_checksum`, `option_accept_non_oracle_mirror` — removed. Never read by any task, so setting them had no effect.
